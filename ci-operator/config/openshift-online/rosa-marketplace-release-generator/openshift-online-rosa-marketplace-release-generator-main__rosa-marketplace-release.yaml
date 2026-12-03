@@ -1,17 +1,20 @@
-base_images:
-  rosa-aws-cli:
-    name: rosa-aws-cli
-    namespace: ci
-    tag: latest
+binary_build_commands: make build
+build_root:
+  image_stream_tag:
+    name: release
+    namespace: openshift
+    tag: golang-1.21
 prowgen:
   enable_secrets_store_csi_driver: true
   expose: true
   private: true
 resources:
   '*':
+    limits:
+      memory: 4Gi
     requests:
-      cpu: 10m
-      memory: 100Mi
+      cpu: 100m
+      memory: 200Mi
 tests:
 - as: monitor
   interval: 4h
@@ -19,6 +22,9 @@ tests:
     env:
       MARKETPLACE_DRY_RUN: "true"
       OCM_LOGIN_ENV: production
+      MARKETPLACE_EXPECTED_AMI_ID: ami-09ab5aa6ddb09a6f9
+      MARKETPLACE_EXPECTED_OCP_VERSION: "5.2"
+      MARKETPLACE_RHCOS_VERSION: 10.2.20261108-0
     test:
     - ref: rosa-marketplace-release-detect
     - ref: rosa-marketplace-release-publish

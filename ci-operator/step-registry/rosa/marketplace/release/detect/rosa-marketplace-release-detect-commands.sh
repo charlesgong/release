@@ -8,10 +8,12 @@ readonly RELEASE_CONTROLLER_RETRY_DELAY_SECONDS="${RELEASE_CONTROLLER_RETRY_DELA
 readonly RELEASE_CONTROLLER_MAX_RETRY_DELAY_SECONDS="${RELEASE_CONTROLLER_MAX_RETRY_DELAY_SECONDS:-30}"
 readonly RELEASE_CONTROLLER_MAX_RESPONSE_BYTES="${RELEASE_CONTROLLER_MAX_RESPONSE_BYTES:-10485760}"
 readonly OCM_RESULT_SIZE=1
+readonly OCM_LOGIN_TIMEOUT_SECONDS="${OCM_LOGIN_TIMEOUT_SECONDS:-30}"
 readonly OCM_REQUEST_TIMEOUT_SECONDS="${OCM_REQUEST_TIMEOUT_SECONDS:-30}"
 readonly OCM_RETRIES="${OCM_RETRIES:-3}"
 readonly OCM_RETRY_DELAY_SECONDS="${OCM_RETRY_DELAY_SECONDS:-2}"
 readonly OCM_LOGIN_ENV="${OCM_LOGIN_ENV:-production}"
+readonly MARKETPLACE_EXPECTED_OCP_VERSION="${MARKETPLACE_EXPECTED_OCP_VERSION:-}"
 readonly ROSA_CREDENTIALS_DIR="${ROSA_CREDENTIALS_DIR:-/etc/rosa-credentials}"
 readonly CURL_BIN="${CURL_BIN:-curl}"
 readonly OCM_BIN="${OCM_BIN:-ocm}"
@@ -67,8 +69,11 @@ validate_settings() {
   [[ "${RELEASE_CONTROLLER_MAX_RETRY_DELAY_SECONDS}" =~ ^[1-9][0-9]*$ ]] || fail "RELEASE_CONTROLLER_MAX_RETRY_DELAY_SECONDS must be a positive integer"
   [[ "${RELEASE_CONTROLLER_MAX_RESPONSE_BYTES}" =~ ^[1-9][0-9]*$ ]] || fail "RELEASE_CONTROLLER_MAX_RESPONSE_BYTES must be a positive integer"
   [[ "${OCM_REQUEST_TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]] || fail "OCM_REQUEST_TIMEOUT_SECONDS must be a positive integer"
+  [[ "${OCM_LOGIN_TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]] || fail "OCM_LOGIN_TIMEOUT_SECONDS must be a positive integer"
   [[ "${OCM_RETRIES}" =~ ^[1-9][0-9]*$ ]] || fail "OCM_RETRIES must be a positive integer"
   [[ "${OCM_RETRY_DELAY_SECONDS}" =~ ^[0-9]+$ ]] || fail "OCM_RETRY_DELAY_SECONDS must be a non-negative integer"
+  [[ -z "${MARKETPLACE_EXPECTED_OCP_VERSION}" || "${MARKETPLACE_EXPECTED_OCP_VERSION}" =~ ^[0-9]+\.[0-9]+$ ]] \
+    || fail "MARKETPLACE_EXPECTED_OCP_VERSION must be an OCP major.minor version"
   (( RELEASE_CONTROLLER_RETRY_DELAY_SECONDS <= RELEASE_CONTROLLER_MAX_RETRY_DELAY_SECONDS )) \
     || fail "RELEASE_CONTROLLER_RETRY_DELAY_SECONDS must not exceed RELEASE_CONTROLLER_MAX_RETRY_DELAY_SECONDS"
   case "${OCM_LOGIN_ENV}" in
@@ -89,26 +94,54 @@ validate_settings() {
 }
 
 login_ocm() {
-  local client_id=""
-  local client_secret=""
-  local offline_token=""
+  local login_method
+  local login_rc
 
-  [[ -f "${ROSA_CREDENTIALS_DIR}/sso-client-id" ]] \
-    && client_id=$(<"${ROSA_CREDENTIALS_DIR}/sso-client-id")
-  [[ -f "${ROSA_CREDENTIALS_DIR}/sso-client-secret" ]] \
-    && client_secret=$(<"${ROSA_CREDENTIALS_DIR}/sso-client-secret")
-  [[ -f "${ROSA_CREDENTIALS_DIR}/ocm-token" ]] \
-    && offline_token=$(<"${ROSA_CREDENTIALS_DIR}/ocm-token")
-
-  if [[ -n "${client_id}" && -n "${client_secret}" ]]; then
+  if [[ -s "${ROSA_CREDENTIALS_DIR}/sso-client-id" \
+     && -s "${ROSA_CREDENTIALS_DIR}/sso-client-secret" ]]; then
+    login_method=sso
     log "Logging into OCM ${OCM_LOGIN_ENV} with SSO credentials"
-    "${OCM_BIN}" login --url "${OCM_LOGIN_ENV}" \
-      --client-id "${client_id}" --client-secret "${client_secret}"
-  elif [[ -n "${offline_token}" ]]; then
+  elif [[ -s "${ROSA_CREDENTIALS_DIR}/ocm-token" ]]; then
+    login_method=token
     log "Logging into OCM ${OCM_LOGIN_ENV} with an offline token"
-    "${OCM_BIN}" login --url "${OCM_LOGIN_ENV}" --token "${offline_token}"
   else
     fail "no OCM credentials found in ${ROSA_CREDENTIALS_DIR}"
+  fi
+
+  if "${PYTHON_BIN}" - "${OCM_LOGIN_TIMEOUT_SECONDS}" "${OCM_BIN}" \
+    "${OCM_LOGIN_ENV}" "${ROSA_CREDENTIALS_DIR}" "${login_method}" <<'PYTHON'
+import subprocess
+import sys
+from pathlib import Path
+
+timeout = int(sys.argv[1])
+command = [sys.argv[2], "login", "--url", sys.argv[3]]
+credential_dir = Path(sys.argv[4])
+if sys.argv[5] == "sso":
+    command += [
+        "--client-id", (credential_dir / "sso-client-id").read_text().strip(),
+        "--client-secret", (credential_dir / "sso-client-secret").read_text().strip(),
+    ]
+else:
+    command += ["--token", (credential_dir / "ocm-token").read_text().strip()]
+
+try:
+    result = subprocess.run(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=timeout, check=False,
+    )
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+sys.exit(result.returncode)
+PYTHON
+  then
+    log "OCM login completed"
+  else
+    login_rc=$?
+    if (( login_rc == 124 )); then
+      fail "OCM login timed out after ${OCM_LOGIN_TIMEOUT_SECONDS} seconds"
+    fi
+    fail "OCM login failed (exit code ${login_rc})"
   fi
 }
 
@@ -294,7 +327,6 @@ main() {
   local ocp_version=""
   local newest_missing=""
   local lookup_rc=0
-  local -a missing=()
 
   validate_settings
   rm -f -- "${STATE_FILE}" "${OCP_VERSION_FILE}"
@@ -313,8 +345,24 @@ main() {
     return 0
   fi
 
+  if [[ -n "${MARKETPLACE_EXPECTED_OCP_VERSION}" ]]; then
+    local accepted_version
+    local matched=false
+    while IFS= read -r accepted_version; do
+      if [[ "${accepted_version}" == "${MARKETPLACE_EXPECTED_OCP_VERSION}" ]]; then
+        matched=true
+        break
+      fi
+    done <<< "${accepted_versions}"
+    [[ "${matched}" == true ]] \
+      || fail "expected OCP version has no accepted nightly stream"
+    accepted_versions="${MARKETPLACE_EXPECTED_OCP_VERSION}"
+    log "Checking only pinned OCP ${MARKETPLACE_EXPECTED_OCP_VERSION} for this rehearsal"
+  fi
+
   login_ocm
   while IFS= read -r ocp_version; do
+    log "Checking ROSA-enabled OCM version ${ocp_version}"
     ocm_get_version "${ocp_version}" "${WORK_DIR}/rosa/${ocp_version}.json"
     if ocm_version_exists "${WORK_DIR}/rosa/${ocp_version}.json" "${ocp_version}"; then
       continue
@@ -322,14 +370,12 @@ main() {
       lookup_rc=$?
     fi
     (( lookup_rc == 1 )) || fail "invalid OCM version response for ${ocp_version}"
-    missing+=("${ocp_version}")
-    if [[ -z "${newest_missing}" ]]; then
-      newest_missing="${ocp_version}"
-    fi
+    newest_missing="${ocp_version}"
+    break
   done <<< "${accepted_versions}"
 
   if [[ -n "${newest_missing}" ]]; then
-    log "Accepted OCP nightly X.Y without a ROSA-enabled OCM version: ${missing[*]}"
+    log "Accepted OCP nightly X.Y without a ROSA-enabled OCM version: ${newest_missing}"
     write_value "${newest_missing}" "${OCP_VERSION_FILE}"
     write_value "ready" "${STATE_FILE}"
     log "Detected newest missing OCP X.Y: ${newest_missing}"
